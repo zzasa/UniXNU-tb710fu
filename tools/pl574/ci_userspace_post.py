@@ -8,6 +8,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import plistlib
 import re
 import subprocess
 import tarfile
@@ -20,7 +21,13 @@ ACF_MD5 = "7ba6173fedee5eaea1a1e41a2164bb88"
 
 
 def run(args):
-    return subprocess.run([str(a) for a in args], check=True, text=True, capture_output=True)
+    try:
+        return subprocess.run([str(a) for a in args], check=True, text=True, capture_output=True)
+    except subprocess.CalledProcessError as e:
+        raise RuntimeError(
+            f"Command failed ({e.returncode}): {' '.join(str(a) for a in e.cmd)}\n"
+            f"stdout:\n{e.stdout}\nstderr:\n{e.stderr}"
+        )
 
 
 def is_macho(path):
@@ -32,14 +39,14 @@ def is_macho(path):
 
 
 def codesign_info(path):
-    p = subprocess.run(["codesign", "--display", "--verbose=4", str(path)], text=True,
-                       capture_output=True, check=True)
-    text = p.stdout + "\n" + p.stderr
+    p = run(["codesign", "--display", "--verbose=4", str(path)])
+    text = (p.stdout or "") + "\n" + (p.stderr or "")
     m = re.search(r"(?m)^CDHash=([0-9a-fA-F]{40})\s*$", text)
     if not m:
         raise SystemExit(f"No CDHash for {path}:\n{text}")
     ident = re.search(r"(?m)^Identifier=([^\r\n]+)$", text)
-    return m.group(1).lower(), (ident.group(1).strip() if ident else None)
+    pages = re.search(r"(?m)^Page size=(\d+)\s*$", text)
+    return m.group(1).lower(), (ident.group(1).strip() if ident else None), (int(pages.group(1)) if pages else None)
 
 
 def sha256_file(path):
@@ -58,32 +65,50 @@ def main():
     app = work / "OPDTouchControl.app"
     assert app.is_dir(), f"missing built app: {app}"
 
+    appex = app / "Contents/PlugIns/OPDTouchControlWidget.appex"
+    appex_exe = appex / "Contents/MacOS/OPDTouchControlWidget"
+    guard = app / "Contents/MacOS/tb710fu-audiomxd-guard"
+    app_exe = app / "Contents/MacOS/OPDTouchControl"
+    widget_ent = work / "widget.entitlements"
+    assert widget_ent.is_file(), f"missing widget entitlements: {widget_ent}"
+
+    print("==> Re-signing nested binaries inside-out with 4096-byte code signature pages")
+
+    # 1) Standalone nested helper daemon inside Contents/MacOS
+    if guard.is_file():
+        run(["codesign", "--force", "--sign", "-", "--pagesize", "4096",
+             "--identifier", "org.unixnu.opd-audio-idle", str(guard)])
+        run(["codesign", "--verify", "--strict", str(guard)])
+
+    # 2) Widget .appex bundle (re-signs its Mach-O + regenerates its CodeResources)
+    assert appex.is_dir() and appex_exe.is_file()
+    run(["codesign", "--force", "--sign", "-", "--pagesize", "4096",
+         "--identifier", "org.unixnu.OPDTouchControl.Widget",
+         "--entitlements", str(widget_ent), str(appex)])
+    run(["codesign", "--verify", "--strict", str(appex)])
+
+    # 3) Outer .app bundle LAST (signs main Mach-O with 4096 pages + regenerates outer CodeResources)
+    run(["codesign", "--force", "--sign", "-", "--pagesize", "4096",
+         "--identifier", "org.unixnu.OPDTouchControl", str(app)])
+    run(["codesign", "--verify", "--deep", "--strict", "--verbose=4", str(app)])
+
+    # Collect CDHashes of all Mach-Os and assert 4 KiB page size on the 3 executable binaries
     machos = sorted((p for p in app.rglob("*") if is_macho(p)),
-                    key=lambda p: len(p.relative_to(app).parts), reverse=True)
+                    key=lambda p: p.as_posix())
     assert machos, "no Mach-O files found in OPDTouchControl.app"
 
     entries = {}
     all_hashes = set()
     for mpath in machos:
         rel = mpath.relative_to(app).as_posix()
-        _, ident = codesign_info(mpath)
-        cmd = ["codesign", "--force", "--sign", "-", "--pagesize", "4096"]
-        if ident:
-            cmd += ["--identifier", ident]
-        if mpath.suffix == "appex" or ".appex/" in str(mpath):
-            pass
-        if mpath.name == "OPDTouchControlWidget" and (work / "widget.entitlements").is_file():
-            cmd += ["--entitlements", str(work / "widget.entitlements")]
-        cmd.append(str(mpath))
-        run(cmd)
-        run(["codesign", "--verify", "--strict", str(mpath)])
-        cdhash, ident2 = codesign_info(mpath)
-        entries[rel] = {"cdhash": cdhash, "sha256": sha256_file(mpath), "identifier": ident2}
+        cdhash, ident, page_size = codesign_info(mpath)
+        if mpath in (guard, appex_exe, app_exe):
+            assert page_size == 4096, f"Expected 4096 page size for {rel}, got {page_size}"
+        entries[rel] = {"cdhash": cdhash, "sha256": sha256_file(mpath), "identifier": ident, "page_size": page_size}
         all_hashes.add(cdhash)
+        print(f"  {rel}: cdhash={cdhash} page_size={page_size} id={ident}")
 
-    run(["codesign", "--verify", "--deep", "--strict", str(app)])
-
-    # Power mode governor bridge daemon (same recipe as install-power-mode.sh, 4 KiB signature pages).
+    # Power mode governor bridge daemon
     power_bin = out / "power-mode"
     run(["clang", "-Wall", "-Wextra", "-Werror", "-O2", "-fblocks",
          "-framework", "IOKit", "-framework", "CoreFoundation",
@@ -91,9 +116,9 @@ def main():
     run(["codesign", "--force", "--sign", "-", "--pagesize", "4096",
          "--identifier", "org.unixnu.tb710fu.power-mode", str(power_bin)])
     run(["codesign", "--verify", "--strict", str(power_bin)])
-    power_cdhash, _ = codesign_info(power_bin)
+    power_cdhash, _, power_pages = codesign_info(power_bin)
     entries["__power_mode__"] = {"cdhash": power_cdhash, "sha256": sha256_file(power_bin),
-                                 "identifier": "org.unixnu.tb710fu.power-mode"}
+                                 "identifier": "org.unixnu.tb710fu.power-mode", "page_size": power_pages}
     all_hashes.add(power_cdhash)
 
     # Pack .app into tar so exact Unix modes survive artifact upload/download intact.
