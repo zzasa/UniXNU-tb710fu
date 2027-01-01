@@ -599,6 +599,9 @@ public:
                 if (s->wValue > 1u) { status = kIOReturnUnsupported; break; }
                 cfgVal[camIdx] = uint8_t(s->wValue);
                 pauseCamera(camIdx, tb710fu_uvc::kDeconfigured, !cfgVal[camIdx]);
+                if (cfgVal[camIdx]) {
+                    pauseCamera(camIdx, tb710fu_uvc::kPortSuspended | tb710fu_uvc::kDeviceSuspended, false);
+                }
                 break;
             case 0x08: resp[0] = cfgVal[camIdx]; respLen = 1; break;
             case 0x0B:
@@ -629,7 +632,21 @@ public:
                     } else {
                         st = defaultProbeCommit();
                         st.bmHint = incoming.bmHint;
-                        if (cs == 0x02) probeState[camIdx] = st;
+                        if (cs == 0x02) {
+                            probeState[camIdx] = st;
+                            if (cfgVal[camIdx]) {
+                                pauseCamera(camIdx, tb710fu_uvc::kPortSuspended | tb710fu_uvc::kDeviceSuspended, false);
+                                for (uint32_t pi = 0; pi < kTbCamCount; ++pi) {
+                                    if (ports[pi] && ports[pi]->camIdx == camIdx && ports[pi]->powered) {
+                                        if (ports[pi]->getPowerState() < 3) {
+                                            ports[pi]->changePowerStateTo(3);
+                                            ports[pi]->changePowerStateToPriv(3);
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                     }
                 } else if (isIn && (bReq == 0x81 || bReq == 0x82 || bReq == 0x83 || bReq == 0x87)) {
                     UvcProbeCommit out = (bReq == 0x81) ? st : defaultProbeCommit();
@@ -1001,7 +1018,10 @@ IOService *Tb710fuVirtualUvcPort::PORT_RESET_AND_CREATE_DEVICE(uint32_t options)
 {
     IOService *dev = this->PORT_CREATE_DEVICE(options);
     auto *hc = static_cast<Tb710fuVirtualUvcController *>(getProvider());
-    if (dev && hc) hc->rememberDevice(camIdx, dev);
+    if (dev && hc) {
+        hc->rememberDevice(camIdx, dev);
+        hc->pauseCamera(camIdx, tb710fu_uvc::kPortSuspended | tb710fu_uvc::kDeviceSuspended, false);
+    }
     return dev;
 }
 
@@ -1158,6 +1178,10 @@ static void enumerateUvcPorts()
         const uint32_t cam = p->camIdx;
         if (__atomic_load_n(&gUvcReadyMask, __ATOMIC_ACQUIRE) & (1u << cam)) continue;
         IOReturn prc = kIOReturnSuccess;
+        p->makeUsable();
+        p->changePowerStateTo(3);
+        p->changePowerStateToPriv(3);
+        for (unsigned w = 0; w < 20 && p->getPowerState() < 3; ++w) IOSleep(10);
         if (p->getPowerState() < 3) {
             (void)p->powerStateWillChangeTo(kIOPMPowerOn, 3, p);
             prc = p->setPowerState(3, p);
@@ -1198,8 +1222,10 @@ static void enumerateUvcPorts()
         IOSleep(80);
         if ((gUvcStats.hcPwrRc == kIOReturnSuccess || hc->getPowerState() >= 3) &&
             (prc == kIOReturnSuccess || p->getPowerState() >= 3) &&
-            (drc == kIOReturnSuccess || dev->getPowerState() >= 2))
+            (drc == kIOReturnSuccess || dev->getPowerState() >= 2)) {
+            hc->pauseCamera(cam, tb710fu_uvc::kPortSuspended | tb710fu_uvc::kDeviceSuspended, false);
             hc->publishDevice(cam, dev, token);
+        }
         dev->release();
     }
     const uint32_t ready = __atomic_load_n(&gUvcReadyMask, __ATOMIC_ACQUIRE);
