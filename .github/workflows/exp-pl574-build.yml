@@ -140,6 +140,8 @@ jobs:
             find "$tree/scripts" -type d -name __pycache__ -prune -exec rm -rf {} +
             shasum -a 256 "$tree/scripts/build-tb710fu-gop-display.py"
           done
+      - name: Apply pl574 video diagnostics patch (vtpv message types)
+        run: git apply --verbose tools/pl574/vt_diag.patch
       - name: Build and verify the native arm64e kernel
         env:
           GITHUB_TOKEN: ${{ github.token }}

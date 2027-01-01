@@ -1,0 +1,86 @@
+diff --git a/package/Tb710fuIris/Tb710fuIrisVfsFirmware.c b/package/Tb710fuIris/Tb710fuIrisVfsFirmware.c
+index 78d427c..b1b70fc 100644
+--- a/package/Tb710fuIris/Tb710fuIrisVfsFirmware.c
++++ b/package/Tb710fuIris/Tb710fuIrisVfsFirmware.c
+@@ -84,7 +84,7 @@ extern int tb710fu_iris33_trigger(int start);
+ static int iris33_status_sysctl SYSCTL_HANDLER_ARGS
+ {
+     (void)oidp; (void)arg1; (void)arg2;
+-    char buf[1024];
++    char buf[2048];
+     buf[0] = '\0';
+     (void)tb710fu_iris33_report(buf, sizeof(buf));
+     return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+diff --git a/package/Tb710fuIris/Tb710fuIrisVideo.cpp b/package/Tb710fuIris/Tb710fuIrisVideo.cpp
+index 15b7d9e..d1331cf 100644
+--- a/package/Tb710fuIris/Tb710fuIrisVideo.cpp
++++ b/package/Tb710fuIris/Tb710fuIrisVideo.cpp
+@@ -50,6 +50,11 @@ extern volatile uint32_t vt_host_frames_out __attribute__((weak_import));
+ extern volatile uint32_t vt_host_errors __attribute__((weak_import));
+ extern volatile uint32_t vt_host_error_stage __attribute__((weak_import));
+ extern volatile int32_t vt_host_error_value __attribute__((weak_import));
++extern volatile uint32_t vt_host_unknown __attribute__((weak_import));
++extern volatile uint32_t vt_host_last_unknown __attribute__((weak_import));
++extern volatile uint32_t vt_host_msgtypes[16] __attribute__((weak_import));
++extern volatile uint32_t vt_host_msgcount __attribute__((weak_import));
++extern volatile uint32_t vt_host_lastflags __attribute__((weak_import));
+ 
+ volatile int32_t tb710fu_video_stats[24];
+ char tb710fu_video_text[128];
+@@ -877,6 +882,28 @@ extern "C" unsigned tb710fu_iris33_report(char *dst, size_t size)
+             v.core.version[0] ? v.core.version : tb710fu_video_text);
+         if (m > 0 && static_cast<size_t>(m) < size - used) n += m;
+     }
++    if (&vt_host_msgcount && size - unsigned(n) >= 200) {
++        char *out = dst + n;
++        size_t room = size - unsigned(n);
++        int m = snprintf(out, room, "TB710FU iris33-vtptypes: unk=%u lastunk=%08x flags=%x n=%u ring=",
++                         vt_host_unknown, vt_host_last_unknown, vt_host_lastflags, vt_host_msgcount);
++        if (m > 0 && static_cast<size_t>(m) < room) {
++            size_t used = static_cast<size_t>(m);
++            const uint32_t total = vt_host_msgcount;
++            const uint32_t keep = total < 16u ? total : 16u;
++            for (uint32_t i = 0; i < keep; ++i) {
++                const uint32_t t = vt_host_msgtypes[(total - keep + i) & 15u];
++                const int r = snprintf(out + used, room - used, "%s%08x", i ? "," : "", t);
++                if (r <= 0 || static_cast<size_t>(r) >= room - used) break;
++                used += static_cast<size_t>(r);
++            }
++            const int e = snprintf(out + used, room - used, "\n");
++            if (e > 0 && static_cast<size_t>(e) < room - used) {
++                used += static_cast<size_t>(e);
++                n += static_cast<int>(used);
++            }
++        }
++    }
+     if (iris_avd_report && size - unsigned(n) >= 192) {
+         const int m = iris_avd_report(dst + n, size - unsigned(n));
+         if (m > 0 && unsigned(m) < size - unsigned(n)) n += m;
+diff --git a/package/Tb710fuIris/qcom-iris/kernel/VtHost.cpp b/package/Tb710fuIris/qcom-iris/kernel/VtHost.cpp
+index 28b84fc..3101391 100644
+--- a/package/Tb710fuIris/qcom-iris/kernel/VtHost.cpp
++++ b/package/Tb710fuIris/qcom-iris/kernel/VtHost.cpp
+@@ -76,6 +76,10 @@ volatile uint32_t vt_host_frames_skipped;   // of those, never given to the devi
+ volatile uint32_t vt_host_error_stage;
+ volatile int32_t vt_host_error_value;
+ volatile uint32_t vt_host_replies, vt_host_unknown, vt_host_last_unknown;
++// Diagnostics: ring of the last 16 message types seen from the guest, the total seen and the last flags.
++volatile uint32_t vt_host_msgtypes[16];
++volatile uint32_t vt_host_msgcount;
++volatile uint32_t vt_host_lastflags;
+ // The host's last diagnostic lines, a ring of 64 (the kernel's message buffer turns over too fast to keep them).
+ char vt_host_trace[64][112];
+ volatile uint32_t vt_host_trace_count;
+@@ -2856,6 +2860,12 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
+     Client *c = static_cast<Client *>(host);
+     Header h;
+     if (!c || !header(m, n, h)) return -1;
++    {
++        const uint32_t at = vt_host_msgcount;
++        vt_host_msgtypes[at & 15u] = h.type;
++        vt_host_msgcount = at + 1u;
++        vt_host_lastflags = h.flags;
++    }
+     // The guest's replies to the host's requests (Dbuf, Demt).
+     if (h.flags & FlagGuestReply) {
+         IOLockLock(c->listLock);
