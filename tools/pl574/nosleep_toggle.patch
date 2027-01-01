@@ -1,0 +1,91 @@
+diff --git a/tools/tb710fu-touch-suite/OPDTouchControl/OPDPopoverView.swift b/tools/tb710fu-touch-suite/OPDTouchControl/OPDPopoverView.swift
+index 2f6b59e..b25caab 100644
+--- a/tools/tb710fu-touch-suite/OPDTouchControl/OPDPopoverView.swift
++++ b/tools/tb710fu-touch-suite/OPDTouchControl/OPDPopoverView.swift
+@@ -126,6 +126,8 @@ final class OPDTelemetryStore: ObservableObject {
+     @Published var chargeLimitOn: Bool = false
+     @Published var chargeLimitPct: Int = 80
+     @Published var hallEnable: Bool = false
++    // 关闭休眠: /Users/Shared/tb710fu_nosleep flag driving the nosleep daemon (caffeinate)
++    @Published var noSleep: Bool = true
+     // On-demand 120Hz frame pacing depth (false = mode 1 light, true = mode 2 full)
+     @Published var fbPerfDeep: Bool = false
+ 
+@@ -379,6 +381,7 @@ final class OPDTelemetryStore: ObservableObject {
+             chargeLimitOn = false
+         }
+         hallEnable = bridge.readHallEnable()
++        noSleep = bridge.readNoSleep()
+     }
+ 
+     func setAlsEnable(_ on: Bool) {
+@@ -406,6 +409,13 @@ final class OPDTelemetryStore: ObservableObject {
+         }
+     }
+ 
++    func setNoSleep(_ on: Bool) {
++        if bridge.setNoSleep(on) {
++            noSleep = bridge.readNoSleep()
++            controlDidChange()
++        }
++    }
++
+     func setFbPerfDeep(_ deep: Bool) {
+         fbPerfDeep = deep
+         reconcileFbPerf()
+diff --git a/tools/tb710fu-touch-suite/OPDTouchControl/OPDSettingsViews.swift b/tools/tb710fu-touch-suite/OPDTouchControl/OPDSettingsViews.swift
+index 2ece686..573e921 100644
+--- a/tools/tb710fu-touch-suite/OPDTouchControl/OPDSettingsViews.swift
++++ b/tools/tb710fu-touch-suite/OPDTouchControl/OPDSettingsViews.swift
+@@ -668,6 +668,12 @@ struct OPDPowerSystemSettingsView: View {
+                 Toggle("熄屏保持联网", isOn: Binding(get: { !telemetry.hallEnable }, set: { telemetry.setHallEnable(!$0) }))
+             }
+ 
++            Section("休眠") {
++                Toggle("关闭休眠（保持唤醒）", isOn: Binding(get: { telemetry.noSleep }, set: { telemetry.setNoSleep($0) }))
++                Text("开启后设备不自动休眠（caffeinate 常驻，屏幕保持常亮）。关闭后恢复系统自动息屏/休眠。")
++                    .font(.caption).foregroundStyle(.secondary)
++            }
++
+             Section("菜单栏状态指示") {
+                 Toggle("菜单栏显示精简功耗与温度", isOn: $telemetry.showMenuBarMetrics)
+                 Text("开启后每 3 秒采样一次功耗和温度，息屏时暂停。")
+diff --git a/tools/tb710fu-touch-suite/OPDTouchControl/OPDTelemetryBridge.h b/tools/tb710fu-touch-suite/OPDTouchControl/OPDTelemetryBridge.h
+index 9553fd6..598c3ed 100644
+--- a/tools/tb710fu-touch-suite/OPDTouchControl/OPDTelemetryBridge.h
++++ b/tools/tb710fu-touch-suite/OPDTouchControl/OPDTelemetryBridge.h
+@@ -195,6 +195,8 @@ typedef void (^OPDTelemetryReportHandler)(NSString * _Nullable basePath, NSError
+ - (BOOL)setChargeLimit:(int32_t)value; // 0=off, 60..95=on
+ - (BOOL)readHallEnable;
+ - (BOOL)setHallEnable:(BOOL)enable;
++- (BOOL)readNoSleep;                  // 关闭休眠 flag (YES = keep awake, no automatic sleep)
++- (BOOL)setNoSleep:(BOOL)enable;
+ - (int32_t)readFbPerfMode;            // -1 unavailable, 0=off, 1=light, 2=full
+ - (BOOL)setFbPerfMode:(int32_t)mode;
+ 
+diff --git a/tools/tb710fu-touch-suite/OPDTouchControl/OPDTelemetryBridge.mm b/tools/tb710fu-touch-suite/OPDTouchControl/OPDTelemetryBridge.mm
+index a43e4c2..e14be62 100644
+--- a/tools/tb710fu-touch-suite/OPDTouchControl/OPDTelemetryBridge.mm
++++ b/tools/tb710fu-touch-suite/OPDTouchControl/OPDTelemetryBridge.mm
+@@ -806,6 +806,21 @@ static void *displayServices() {
+         _awake = kIOPMNullAssertionID;
+     return YES;
+ }
++// 关闭休眠 switch: the org.unixnu.nosleep LaunchDaemon watches this flag file and
++// runs caffeinate -dimsu only while it reads "1". A missing file means enabled.
++- (BOOL)readNoSleep {
++    NSString *s = [NSString stringWithContentsOfFile:@"/Users/Shared/tb710fu_nosleep"
++                                            encoding:NSUTF8StringEncoding error:nil];
++    if (!s) return YES;
++    return ![[s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
++                isEqualToString:@"0"];
++}
++- (BOOL)setNoSleep:(BOOL)enable {
++    if (geteuid() < 500) return NO;
++    return [[NSString stringWithFormat:@"%@\n", enable ? @"1" : @"0"]
++                writeToFile:@"/Users/Shared/tb710fu_nosleep" atomically:YES
++                   encoding:NSUTF8StringEncoding error:nil];
++}
+ - (int32_t)readFbPerfMode { return readSysctlInt("kern.opd2515.fb_perf", -1); }
+ - (BOOL)setFbPerfMode:(int32_t)mode { return writeSysctlInt("kern.opd2515.fb_perf", mode); }
+ 

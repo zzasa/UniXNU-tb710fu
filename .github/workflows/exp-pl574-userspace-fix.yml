@@ -47,6 +47,7 @@ jobs:
             echo "70d4cb0024d1365d08ffe83712860b29179c197e0c18acb45db2c2b2f8c3daee  tools/tb710fu-touch-suite/OPDTouchControl/Resources/TabPenPro.png" | shasum -a 256 -c -
             work="$RUNNER_TEMP/pl574-ui"
             mkdir -p "$work"
+            git apply --verbose tools/pl574/nosleep_toggle.patch
             OPD_CODESIGN_ID="-" bash tools/tb710fu-touch-suite/OPDTouchControl/build_and_install.sh "$work"
             python3 tools/pl574/ci_userspace_post.py --work "$work" --out pl574-userspace-out
           ) > build.log 2>&1 || rc=$?
