@@ -1,0 +1,347 @@
+name: TB710FU exp-pl574 full bringup build
+on:
+  push:
+    branches: [exp/pl574-full-bringup]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: pl574-full-build
+  cancel-in-progress: false
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  kernel:
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - name: Check out the device project
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check out the pinned official framework
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/UniXNU
+          ref: 0c1bac3d51a3009dca1708b15a5198f4b43d057a
+          path: .work/UniXNU
+          persist-credentials: false
+      - name: Check out the pinned official Adreno740 R16 driver
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/Adreno740
+          ref: 0bd6c5e4528833401bd635224862c3f111587866
+          path: .work/Adreno740
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # actions/setup-python v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Normalize script permissions
+        run: |
+          set -euo pipefail
+          find scripts tools drivers package -type f \( -name '*.py' -o -name '*.sh' \) -exec chmod +x {} + 2>/dev/null || true
+      - name: Validate macOS profile and source locks
+        run: python3 tools/ci_kernel.py configure
+      - name: Exercise the actual CDC protocol, hardware predicates and DWC3 core
+        run: |
+          set -euo pipefail
+          python3 scripts/check_usb_cdc_protocol.py
+          python3 scripts/check_usb_cdc_hardware.py
+          python3 scripts/check_usb_cdc_transport.py
+          python3 scripts/check_boot_mark_names.py
+      - name: Exercise the battery codec and USB-C port manager
+        run: |
+          python3 scripts/check-tb710fu-power-host.py
+          clang++ -std=c++17 -Wall -Wextra -Werror tests/tb710fu_ucsi_test.cpp -o "${RUNNER_TEMP}/tb710fu-ucsi-test"
+          "${RUNNER_TEMP}/tb710fu-ucsi-test"
+      - name: Restore Homebrew bottle cache
+        id: restore-brew
+        continue-on-error: true
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # actions/cache v6.1.0
+        with:
+          path: ~/Library/Caches/Homebrew
+          key: brew-bottles-macos26-llvm-lld-mtools-dtc-unifdef-v1
+      - name: Install the official host tools
+        run: |
+          set -euo pipefail
+          brew install llvm lld mtools dtc
+          if ! command -v unifdef >/dev/null; then
+            brew install unifdef
+            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk macosx --show-sdk-version
+          df -h .
+      - name: Record the runner compiler identity
+        run: |
+          set -euo pipefail
+          {
+            echo "CI_XCODE_VERSION=$(xcodebuild -version | tr '\n' ' ' | sed 's/  */ /g')"
+            echo "CI_MACOS_SDK=$(xcrun --sdk macosx --show-sdk-version)"
+            echo "CI_IPHONEOS_SDK=$(xcrun --sdk iphoneos --show-sdk-version)"
+            echo "CI_HOST=$(sw_vers -productVersion)-$(uname -m)"
+          } >> "$GITHUB_ENV"
+      - name: Compute the cloud-build cache identity
+        id: cache-key
+        run: python3 tools/ci_cache.py key --github-output "$GITHUB_OUTPUT"
+      - name: Initialize the pinned UFS and Adreno740 interface submodules
+        run: git -C .work/UniXNU submodule update --init --depth 1 -- kits/XnuPrelink kits/VerifiedRoot drivers/VirtioMmioBlock drivers/RamBlock drivers/AppleKeyStoreState drivers/SoftwareAES drivers/GopFramebuffer drivers/Adreno740 drivers/AdrenoMetal kits/ArmSmmu4K kits/AdrenoFirmware kits/AdrenoPM4
+      - name: Checkout the locked XnuPrelink revision
+        run: |
+          set -euo pipefail
+          revision=$(python3 -c 'import json; print(json.load(open("upstream.lock.json"))["xnu_prelink"]["commit"])')
+          git -C .work/UniXNU/kits/XnuPrelink fetch --unshallow origin main || true
+          git -C .work/UniXNU/kits/XnuPrelink checkout -q "$revision"
+          git -C .work/UniXNU update-index --cacheinfo "160000,$revision,kits/XnuPrelink"
+      - name: Restore the pinned source checkouts
+        id: restore-feeds
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # actions/cache v6.1.0
+        with:
+          path: .work/UniXNU/out/feeds
+          key: ${{ steps.cache-key.outputs.feeds-key }}
+          fail-on-cache-miss: false
+      - name: Restore the XNU compile cache
+        id: restore-xnu
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # actions/cache v6.1.0
+        with:
+          path: |
+            .work/UniXNU/out/tb710fu/*/tb710fu_macos/tree/build/xnu/ios-obj
+            .work/UniXNU/out/tb710fu/*/tb710fu_macos/tree/.cache/xnu-work
+            .work/UniXNU/out/tb710fu/*/tb710fu_macos/tree/.cache/fakeroot
+            .work/UniXNU/out/tb710fu/*/tb710fu_macos/tree/.cache/sources
+            .work/UniXNU/out/tb710fu/*/tb710fu_macos/xnu-inputs.json
+            .work/UniXNU/out/tb710fu/*/tb710fu_macos/.ci-cache
+          key: ${{ steps.cache-key.outputs.xnu-key }}
+          fail-on-cache-miss: false
+      - name: Validate the restored XNU state and pin its timestamps
+        id: adopt
+        run: python3 tools/ci_cache.py adopt --key "${{ steps.cache-key.outputs.xnu-key }}" --github-output "$GITHUB_OUTPUT"
+      - name: Refresh the device build scripts in the tree
+        run: |
+          set -euo pipefail
+          for tree in .work/UniXNU/out/tb710fu/*/tb710fu_macos/tree; do
+            [ -d "$tree/scripts" ] || continue
+            cp -R scripts/. "$tree/scripts/"
+            find "$tree/scripts" -type d -name __pycache__ -prune -exec rm -rf {} +
+            shasum -a 256 "$tree/scripts/build-tb710fu-gop-display.py"
+          done
+      - name: Build and verify the native arm64e kernel
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          JOBS: '4'
+        run: python3 tools/ci_kernel.py native
+      - name: Record the compiled XNU objects for the cache
+        run: python3 tools/ci_cache.py record --key "${{ steps.cache-key.outputs.xnu-key }}"
+      - name: Save the XNU compile cache
+        if: success() && steps.restore-xnu.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # actions/cache v6.1.0
+        with:
+          path: |
+            .work/UniXNU/out/tb710fu/*/tb710fu_macos/tree/build/xnu/ios-obj
+            .work/UniXNU/out/tb710fu/*/tb710fu_macos/tree/.cache/xnu-work
+            .work/UniXNU/out/tb710fu/*/tb710fu_macos/tree/.cache/fakeroot
+            .work/UniXNU/out/tb710fu/*/tb710fu_macos/tree/.cache/sources
+            .work/UniXNU/out/tb710fu/*/tb710fu_macos/xnu-inputs.json
+            .work/UniXNU/out/tb710fu/*/tb710fu_macos/.ci-cache
+          key: ${{ steps.cache-key.outputs.xnu-key }}
+      - name: Save the pinned source checkouts
+        if: success() && steps.restore-feeds.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # actions/cache v6.1.0
+        with:
+          path: .work/UniXNU/out/feeds
+          key: ${{ steps.cache-key.outputs.feeds-key }}
+      - name: Restore the verified macOS kernelcache input
+        id: restore-kernelcache
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # actions/cache v6.1.0
+        with:
+          path: .work/UniXNU/out/ipsw/*/kernelcache.decompressed
+          key: ${{ steps.cache-key.outputs.ipsw-key }}
+          fail-on-cache-miss: false
+      - name: Strictly prelink the native kernel from this job
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 tools/ci_kernel.py prelink
+      - name: Build TB710FU CoreAudio HAL speaker plugin
+        run: python3 scripts/build-tb710fu-audio-hal.py .work/artifacts/audio-hal arm64e-apple-macos15.0
+      - name: Save the verified macOS kernelcache input
+        if: success() && steps.restore-kernelcache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # actions/cache v6.1.0
+        with:
+          path: .work/UniXNU/out/ipsw/*/kernelcache.decompressed
+          key: ${{ steps.cache-key.outputs.ipsw-key }}
+      - name: Verify the fileset with the production DarwinBoot parser
+        run: |
+          set -euo pipefail
+          work=$(cat .work/resolved-work.txt)
+          python3 .work/UniXNU/drivers/DarwinBoot/Test/test-kernel-parser.py "$work/kernel/kernel.macho" 2>&1 | tee .work/artifacts/loader-parser.log
+          python3 tools/verify/verify_kernel_l2.py --kernel "$work/kernel/kernel.macho" --archive "$work/tree/build/tb710fu-a750/libTb710fuA750.a" --report .work/artifacts/l2-gpu-verify.json
+      - name: Build and 4KiB-sign unixnu-wpa_supplicant for macOS arm64e
+        run: |
+          set -euo pipefail
+          work=$(cat .work/resolved-work.txt)
+          deps="$work/tree/.cache/sources/ath12k-deps"
+          if [ -d "$deps" ]; then
+            rm -rf drivers/Ath12kWifi/deps
+            ln -s "$(cd "$deps" && pwd)" drivers/Ath12kWifi/deps
+          fi
+          python3 drivers/Ath12kWifi/tools/build-supplicant.py --target macos
+          mkdir -p .work/artifacts/wifi
+          cp drivers/Ath12kWifi/out/wpa-macos/bin/wpa_supplicant .work/artifacts/wifi/unixnu-wpa_supplicant
+          cp drivers/Ath12kWifi/out/wpa-macos/report.json .work/artifacts/wifi/wpa_supplicant-report.json
+          codesign --force --sign - --pagesize 4096 --identifier org.unixnu.wpa_supplicant .work/artifacts/wifi/unixnu-wpa_supplicant
+          codesign --verify --strict .work/artifacts/wifi/unixnu-wpa_supplicant
+          codesign --display --verbose=4 .work/artifacts/wifi/unixnu-wpa_supplicant > .work/artifacts/wifi/sign-info.txt 2>&1
+          cat .work/artifacts/wifi/sign-info.txt
+          shasum -a 256 .work/artifacts/wifi/unixnu-wpa_supplicant
+      - name: Collect the selected logs and artifacts
+        if: always()
+        run: python3 tools/ci_kernel.py collect
+      - name: Upload kernel + HAL + Wi-Fi artifacts
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: pl574-kernel
+          path: |
+            .work/artifacts/kernel/
+            .work/artifacts/audio-hal/
+            .work/artifacts/wifi/
+            .work/artifacts/loader-parser.log
+            .work/artifacts/l2-gpu-verify.json
+          if-no-files-found: error
+          retention-days: 7
+
+  gpu:
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      UNIXNU_COMMIT: 0c1bac3d51a3009dca1708b15a5198f4b43d057a
+      MESA_COMMIT: 85fda3b36405bcaea8bffc64aa4f2651dc90770d
+      GPU_ADDON_BUDGET: 12582912
+    steps:
+      - name: Check out TB710FU repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check out pinned NativeMetal GPU driver
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/NativeMetal
+          ref: 7b8620cbd28a257d87d67d1ce3298dd4ad7f8911
+          path: external/NativeMetal
+          persist-credentials: false
+      - name: Check out pinned UniXNU framework
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: UniXNU/UniXNU
+          ref: 0c1bac3d51a3009dca1708b15a5198f4b43d057a
+          path: .work/UniXNU
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # actions/setup-python v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Install macOS build tools (llvm, bison, ninja, meson, rust 1.98.0)
+        run: |
+          set -euo pipefail
+          brew install llvm bison ninja
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          python3 -m pip install --quiet -r .work/UniXNU/scripts/requirements-adreno-compiler.txt
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          cargo +1.98.0 --version
+          xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
+      - name: Restore cached arm64e Mesa compiler-only archives
+        id: cache-mesa
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # actions/cache v6.1.0
+        with:
+          path: |
+            .work/mesa-src
+            .work/mesa-compiler-macos27
+          key: mesa-compiler-arm64e-macos27-${{ env.MESA_COMMIT }}-a7xx-quirks-v2
+      - name: Build & audit arm64e NativeAdrenoMetalV2.bundle and NGPUADD2 addon
+        run: |
+          set -euo pipefail
+          args=(
+            --source external/NativeMetal
+            --framework .work/UniXNU
+            --mesa-src .work/mesa-src
+            --mesa-build .work/mesa-compiler-macos27
+            --out build/tb710fu-native-metal-v2
+            --work .work/native-metal-v2-work
+            --budget-bytes "${GPU_ADDON_BUDGET}"
+            --publish
+          )
+          python3 scripts/build-tb710fu-native-metal-v2.py "${args[@]}"
+          tar -czf build/tb710fu-native-metal-v2/NativeAdrenoMetal.bundle.tar.gz \
+            -C build/tb710fu-native-metal-v2 NativeAdrenoMetal.bundle
+      - name: Upload NativeMetal V2 GPU addon artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: pl574-gpu
+          path: |
+            build/tb710fu-native-metal-v2/gpuaddon.bin
+            build/tb710fu-native-metal-v2/NativeAdrenoMetal.bundle.tar.gz
+            build/tb710fu-native-metal-v2/report.json
+          if-no-files-found: error
+          retention-days: 7
+
+  userspace:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - name: Check out device repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # actions/setup-python v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Prepare Xcode path, script modes, and exact PNG asset
+        run: |
+          set -euo pipefail
+          if [ ! -d /Applications/Xcode.app/Contents/Developer ]; then
+            sudo ln -sfn /Applications/Xcode_26.6.app /Applications/Xcode.app
+          fi
+          mkdir -p tools/tb710fu-touch-suite/OPDTouchControl/Resources
+          curl -fsSL --retry 3 -o tools/tb710fu-touch-suite/OPDTouchControl/Resources/TabPenPro.png \
+            "https://raw.githubusercontent.com/limingerf/UniXNU-tb710fu/7103b17ddaa5dc6f8ddebaf5589e3e7b3de6bd79/tools/tb710fu-touch-suite/OPDTouchControl/Resources/TabPenPro.png"
+          echo "70d4cb0024d1365d08ffe83712860b29179c197e0c18acb45db2c2b2f8c3daee  tools/tb710fu-touch-suite/OPDTouchControl/Resources/TabPenPro.png" | shasum -a 256 -c -
+          find tools package -type f -name '*.sh' -exec chmod +x {} + 2>/dev/null || true
+          find tools -type f -name '*.py' -exec chmod +x {} + 2>/dev/null || true
+          xcodebuild -version
+      - name: Build OPDTouchControl.app and post-process userland payloads
+        env:
+          OPD_CODESIGN_ID: "-"
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/pl574-ui"
+          mkdir -p "$work"
+          bash tools/tb710fu-touch-suite/OPDTouchControl/build_and_install.sh "$work"
+          python3 tools/pl574/ci_userspace_post.py --work "$work" --out pl574-userspace-out
+      - name: Upload userland touch suite + power-mode + ACF
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: pl574-userspace
+          path: |
+            pl574-userspace-out/
+          if-no-files-found: error
+          retention-days: 7
