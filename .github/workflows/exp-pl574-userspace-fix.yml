@@ -48,12 +48,13 @@ jobs:
             work="$RUNNER_TEMP/pl574-ui"
             mkdir -p "$work"
             git apply --verbose tools/pl574/nosleep_toggle.patch
+            git apply --verbose tools/pl574/kbd_pointer_popup.patch
             OPD_CODESIGN_ID="-" bash tools/tb710fu-touch-suite/OPDTouchControl/build_and_install.sh "$work"
             python3 tools/pl574/ci_userspace_post.py --work "$work" --out pl574-userspace-out
           ) > build.log 2>&1 || rc=$?
           echo "$rc" > rc.txt
           echo "Pipeline exit code: $rc"
-          ls -la build.log rc.txt pl574-userspace-out 2>/dev/null || true
+          ls -la rc.txt pl574-userspace-out 2>/dev/null || true
           tail -n 80 build.log || true
       - name: Upload userland artifact and build log
         if: always()

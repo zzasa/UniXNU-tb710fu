@@ -1,0 +1,36 @@
+diff --git a/tools/tb710fu-touch-suite/OPDTouchControl/Keyboard/OPDFocusMonitor.swift b/tools/tb710fu-touch-suite/OPDTouchControl/Keyboard/OPDFocusMonitor.swift
+index d233b87..01d75da 100644
+--- a/tools/tb710fu-touch-suite/OPDTouchControl/Keyboard/OPDFocusMonitor.swift
++++ b/tools/tb710fu-touch-suite/OPDTouchControl/Keyboard/OPDFocusMonitor.swift
+@@ -1102,7 +1102,8 @@ final class OPDFocusMonitor {
+         let work = DispatchWorkItem { [weak self] in
+             guard let self, let kbd = self.keyboard, kbd.autoPopupEnabled, !kbd.isVisible else { return }
+             guard AXIsProcessTrusted() else { return }
+-            self.evaluateSystemFocusedElementAsync(trigger: "followup", allowHide: false)
++            let loc = (CACurrentMediaTime() - self.lastTapDownTime) < 0.8 ? self.lastTapScreenLoc : nil
++            self.evaluateSystemFocusedElementAsync(trigger: "followup", allowHide: false, clickLoc: loc)
+         }
+         tapFollowupWork = work
+         DispatchQueue.main.asyncAfter(deadline: .now() + 0.022, execute: work)
+@@ -1126,6 +1127,21 @@ final class OPDFocusMonitor {
+             let tAxMs = (CACurrentMediaTime() - tAx0) * 1000.0
+             let elemPid = targetElem.flatMap { Self.externalOwner($0) } ?? pid
+             var res = Self.inspectElementOffMain(targetElem, pid: elemPid, tAxMs: tAxMs, timeout: axTimeout)
++            // Touch-triggered probes (mouseDown / mouseUp / followup) accept the focused element
++            // only when the tap actually landed on it. A text field that keeps focus while the
++            // user taps a menu or another non-input control must not pop the keyboard: downgrade
++            // and let the hit-test below decide what is really under the finger.
++            if res.editable, let pt = clickLoc, primaryMaxY > 0 {
++                let focusedAppKit: NSRect = !res.focusedFrameTopLeft.isEmpty
++                    ? opdQuartzToAppKitRect(res.focusedFrameTopLeft, primaryScreenMaxY: primaryMaxY)
++                    : .zero
++                let frameKnown = focusedAppKit.width > 1.0 && focusedAppKit.height > 1.0
++                if !frameKnown || !opdPointMatchesFocusedInput(clickPoint: pt, focusedFrame: focusedAppKit, tolerance: 40.0) {
++                    res = OPDAXInspectionResult(editable: false, role: res.role, pid: res.pid, elemHash: res.elemHash,
++                                                tAxMs: res.tAxMs, tEditMs: res.tEditMs, focusedFrameTopLeft: res.focusedFrameTopLeft,
++                                                inputContextKind: res.inputContextKind, element: nil)
++                }
++            }
+             // Fallback hit-test under clickLoc for non-activating overlays (e.g. Spotlight, XPC sheets)
+             // whose focused element is not exposed via the previous app's activePID.
+             if !res.editable, let pt = clickLoc, primaryMaxY > 0 {
