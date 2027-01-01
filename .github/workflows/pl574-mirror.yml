@@ -1,0 +1,29 @@
+name: Mirror pl574 kernel artifact to prerelease
+on:
+  push:
+    branches: [exp/pl574-mirror]
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download pl574-kernel from run and attach to prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p kernel-art
+          gh run download 53102556935 --repo "${GITHUB_REPOSITORY}" -n pl574-kernel --dir kernel-art
+          tar -czf pl574-kernel.tar.gz -C kernel-art .
+          sha256sum pl574-kernel.tar.gz
+          ls -lh pl574-kernel.tar.gz
+          gh release create pl574-ci-artifacts --repo "${GITHUB_REPOSITORY}" --target "${GITHUB_SHA}" --prerelease \
+            --title "pl574 CI artifact mirror (temporary)" \
+            --notes "Temporary mirror of CI build artifacts for offline signing verification. Only public-source compiled binaries; no device identifiers." \
+            pl574-kernel.tar.gz
