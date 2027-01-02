@@ -796,8 +796,9 @@ void replyDecoderCapabilities(Client *c, const Header &h, const uint8_t *m, uint
         w.header(h.type, FlagReply, h.uuid, h.request);
         w.s32(cc(",err"), 0);
         w.u32(cc(",ver"), 6);
-        static const uint32_t replyKeys[5] = {cc(",cap"), cc(",pro"), cc(",val"), cc(",dec"), cc(",sup")};
-        for (unsigned i = 0; i < 5; ++i) w.plist(replyKeys[i], *p, capsDict);
+        // Verified from VideoToolbox vtGuestCopyDecoderCapabilities disassembly:
+        // guest reads the capability CFDictionary from key ',dca' and protocol version from ',ver' (=u32).
+        w.plist(cc(",dca"), *p, capsDict);
         if (w.ok()) {
             vt_dcap_last_size = w.size();
             vt_dcap_rep_count = vt_dcap_rep_count + 1u;
