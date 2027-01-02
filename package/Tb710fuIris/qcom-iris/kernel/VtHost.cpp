@@ -76,6 +76,15 @@ volatile uint32_t vt_host_frames_skipped;   // of those, never given to the devi
 volatile uint32_t vt_host_error_stage;
 volatile int32_t vt_host_error_value;
 volatile uint32_t vt_host_replies, vt_host_unknown, vt_host_last_unknown;
+// Diagnostics: ring of the last 16 message types seen from the guest, the total seen and the last flags.
+volatile uint32_t vt_host_msgtypes[16];
+volatile uint32_t vt_host_msgcount;
+volatile uint32_t vt_host_lastflags;
+// dcap (decoder capabilities) handler + raw request evidence.
+volatile uint32_t vt_dcap_req_count;
+volatile uint32_t vt_dcap_rep_count;
+volatile uint32_t vt_dcap_last_size;
+char vt_dcap_req_hex[4][420];
 // The host's last diagnostic lines, a ring of 64 (the kernel's message buffer turns over too fast to keep them).
 char vt_host_trace[64][112];
 volatile uint32_t vt_host_trace_count;
@@ -727,6 +736,80 @@ void replyStatus(Client *c, const Header &h, int32_t error) {
     w.header(h.type, FlagReply, h.uuid, h.request);
     w.s32(cc(",err"), error);
     sendToGuest(c, w, buffer);
+}
+
+void recordDcapReq(const uint8_t *m, uint32_t n) {
+    const uint32_t slot = __atomic_fetch_add(&vt_dcap_req_count, 1, __ATOMIC_RELAXED);
+    if (slot >= 4u || !m) return;
+    static const char hx[] = "0123456789abcdef";
+    const uint32_t limit = n < 200u ? n : 200u;
+    char *out = vt_dcap_req_hex[slot];
+    uint32_t pos = 0;
+    for (uint32_t i = 0; i < limit && pos + 2u < 420u; ++i) {
+        const uint8_t b = m[i];
+        out[pos++] = hx[b >> 4];
+        out[pos++] = hx[b & 15u];
+    }
+    out[pos] = '\0';
+}
+
+// Reply to VideoToolbox's vtGuestCopyDecoderCapabilities ('dcap') request with the codec's
+// profile/level capabilities in the schema AvdProvider publishes for AppleAVD. Attach the
+// capability dictionary under plausible 'para' keys so the guest's key lookup finds it.
+void replyDecoderCapabilities(Client *c, const Header &h, const uint8_t *m, uint32_t n) {
+    recordDcapReq(m, n);
+    bool isHevc = true;
+    bool sawAvc = false, sawHevc = false;
+    for (uint32_t i = 0; i + 4u <= n; ++i) {
+        if (memcmp(m + i, "hvc1", 4) == 0 || memcmp(m + i, "hev1", 4) == 0) sawHevc = true;
+        if (memcmp(m + i, "avc1", 4) == 0) sawAvc = true;
+    }
+    if (sawAvc && !sawHevc) isHevc = false;
+
+    Plist *p = new Plist();
+    uint8_t *buffer = static_cast<uint8_t *>(IOMallocZero(8192));
+    if (p && buffer) {
+        char profStrs[3][12];
+        int profNodes[3], dKeys[3], dVals[3];
+        const int profValsAvc[3] = {66, 77, 100};
+        const int profValsHevc[2] = {1, 2};
+        const unsigned pc = isHevc ? 2u : 3u;
+        for (unsigned i = 0; i < pc; ++i) {
+            const int pv = isHevc ? profValsHevc[i] : profValsAvc[i];
+            snprintf(profStrs[i], sizeof profStrs[i], "%u", static_cast<unsigned>(pv));
+            profNodes[i] = p->integer(pv);
+        }
+        const int arrayIdx = p->array(profNodes, pc);
+        const int lvKey = p->string("VTMaxDecodeLevel");
+        for (unsigned i = 0; i < pc; ++i) {
+            const int oneKey[1] = {lvKey};
+            const int lvVal[1] = {p->integer(isHevc ? 156 : 52)};
+            dVals[i] = p->dict(oneKey, lvVal, 1);
+            dKeys[i] = p->string(profStrs[i]);
+        }
+        const int detailsIdx = p->dict(dKeys, dVals, pc);
+        const int capKeysP[2] = {p->string("VTSupportedProfileArray"), p->string("VTPerProfileDetails")};
+        const int capValsP[2] = {arrayIdx, detailsIdx};
+        const int capsDict = p->dict(capKeysP, capValsP, 2);
+
+        Writer w(buffer, 8192);
+        w.header(h.type, FlagReply, h.uuid, h.request);
+        w.s32(cc(",err"), 0);
+        w.u32(cc(",ver"), 6);
+        static const uint32_t replyKeys[5] = {cc(",cap"), cc(",pro"), cc(",val"), cc(",dec"), cc(",sup")};
+        for (unsigned i = 0; i < 5; ++i) w.plist(replyKeys[i], *p, capsDict);
+        if (w.ok()) {
+            vt_dcap_last_size = w.size();
+            vt_dcap_rep_count = vt_dcap_rep_count + 1u;
+            sendToGuest(c, w, buffer);
+        } else {
+            replyStatus(c, h, -12904);
+        }
+    } else {
+        replyStatus(c, h, -12904);
+    }
+    delete p;
+    if (buffer) IOFree(buffer, 8192);
 }
 
 // A request of the host's (Dbuf, Demt) and the guest's reply to it (up to two seconds).
@@ -2856,6 +2939,12 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
     Client *c = static_cast<Client *>(host);
     Header h;
     if (!c || !header(m, n, h)) return -1;
+    {
+        const uint32_t at = vt_host_msgcount;
+        vt_host_msgtypes[at & 15u] = h.type;
+        vt_host_msgcount = at + 1u;
+        vt_host_lastflags = h.flags;
+    }
     // The guest's replies to the host's requests (Dbuf, Demt).
     if (h.flags & FlagGuestReply) {
         IOLockLock(c->listLock);
@@ -2972,6 +3061,9 @@ int vt_host_message(void *host, const uint8_t *m, uint32_t n, const uint32_t *su
         replyStatus(c, h, error);
         break;
     }
+    case cc("dcap"):
+        replyDecoderCapabilities(c, h, m, n);
+        break;
     case cc("dsup"): case cc("esup"):
         supportedProperties(c, h, s);
         break;

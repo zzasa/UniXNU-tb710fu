@@ -50,6 +50,15 @@ extern volatile uint32_t vt_host_frames_out __attribute__((weak_import));
 extern volatile uint32_t vt_host_errors __attribute__((weak_import));
 extern volatile uint32_t vt_host_error_stage __attribute__((weak_import));
 extern volatile int32_t vt_host_error_value __attribute__((weak_import));
+extern volatile uint32_t vt_host_unknown __attribute__((weak_import));
+extern volatile uint32_t vt_host_last_unknown __attribute__((weak_import));
+extern volatile uint32_t vt_host_msgtypes[16] __attribute__((weak_import));
+extern volatile uint32_t vt_host_msgcount __attribute__((weak_import));
+extern volatile uint32_t vt_host_lastflags __attribute__((weak_import));
+extern volatile uint32_t vt_dcap_req_count __attribute__((weak_import));
+extern volatile uint32_t vt_dcap_rep_count __attribute__((weak_import));
+extern volatile uint32_t vt_dcap_last_size __attribute__((weak_import));
+extern char vt_dcap_req_hex[4][420] __attribute__((weak_import));
 
 volatile int32_t tb710fu_video_stats[24];
 char tb710fu_video_text[128];
@@ -876,6 +885,39 @@ extern "C" unsigned tb710fu_iris33_report(char *dst, size_t size)
             tb710fu_video_last_log,
             v.core.version[0] ? v.core.version : tb710fu_video_text);
         if (m > 0 && static_cast<size_t>(m) < size - used) n += m;
+    }
+    if (&vt_host_msgcount && size - unsigned(n) >= 200) {
+        char *out = dst + n;
+        size_t room = size - unsigned(n);
+        int m = snprintf(out, room, "TB710FU iris33-vtptypes: unk=%u lastunk=%08x flags=%x n=%u ring=",
+                         vt_host_unknown, vt_host_last_unknown, vt_host_lastflags, vt_host_msgcount);
+        if (m > 0 && static_cast<size_t>(m) < room) {
+            size_t used = static_cast<size_t>(m);
+            const uint32_t total = vt_host_msgcount;
+            const uint32_t keep = total < 16u ? total : 16u;
+            for (uint32_t i = 0; i < keep; ++i) {
+                const uint32_t t = vt_host_msgtypes[(total - keep + i) & 15u];
+                const int r = snprintf(out + used, room - used, "%s%08x", i ? "," : "", t);
+                if (r <= 0 || static_cast<size_t>(r) >= room - used) break;
+                used += static_cast<size_t>(r);
+            }
+            const int e = snprintf(out + used, room - used, "\n");
+            if (e > 0 && static_cast<size_t>(e) < room - used) {
+                used += static_cast<size_t>(e);
+                n += static_cast<int>(used);
+            }
+        }
+    }
+    if (&vt_dcap_req_count && size - unsigned(n) >= 500) {
+        const uint32_t cnt = vt_dcap_req_count;
+        for (uint32_t i = 0; i < cnt && i < 4u; ++i) {
+            const char *hxs = vt_dcap_req_hex[i];
+            if (!hxs || !hxs[0]) continue;
+            int m = snprintf(dst + n, size - unsigned(n), "TB710FU iris33-dcap%u: reps=%u rsz=%u hex=%s\n",
+                             i, vt_dcap_rep_count, vt_dcap_last_size, hxs);
+            if (m > 0 && static_cast<size_t>(m) < size - unsigned(n)) n += m;
+            else break;
+        }
     }
     if (iris_avd_report && size - unsigned(n) >= 192) {
         const int m = iris_avd_report(dst + n, size - unsigned(n));
