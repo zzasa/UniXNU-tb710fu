@@ -754,8 +754,11 @@ void recordDcapReq(const uint8_t *m, uint32_t n) {
 }
 
 // Reply to VideoToolbox's vtGuestCopyDecoderCapabilities ('dcap') request with the codec's
-// profile/level capabilities in the schema AvdProvider publishes for AppleAVD. Attach the
-// capability dictionary under plausible 'para' keys so the guest's key lookup finds it.
+// profile/level capabilities. The guest returns ',dca' verbatim and stores it as
+// VTCodecSupportDict[@"hvc1"], which isSup() reads directly: it expects 'VTSupportedProfiles'
+// (CFArray of CFNumber profile_idc) and 'VTPerProfileSupport' (CFDictionary keyed by decimal
+// profile strings with VTMaxDecodeLevel and VTMaxPlaybackLevel CFNumbers). Also keep the
+// AppleAVD IORegistry keys for any other consumer.
 void replyDecoderCapabilities(Client *c, const Header &h, const uint8_t *m, uint32_t n) {
     recordDcapReq(m, n);
     bool isHevc = true;
@@ -770,27 +773,34 @@ void replyDecoderCapabilities(Client *c, const Header &h, const uint8_t *m, uint
     uint8_t *buffer = static_cast<uint8_t *>(IOMallocZero(8192));
     if (p && buffer) {
         char profStrs[3][12];
-        int profNodes[3], dKeys[3], dVals[3];
+        int profNodesA[3], profNodesB[3], keysA[3], keysB[3], dIdxA[3], dIdxB[3];
         const int profValsAvc[3] = {66, 77, 100};
         const int profValsHevc[2] = {1, 2};
         const unsigned pc = isHevc ? 2u : 3u;
+        const int maxLevel = isHevc ? 156 : 62;
         for (unsigned i = 0; i < pc; ++i) {
             const int pv = isHevc ? profValsHevc[i] : profValsAvc[i];
             snprintf(profStrs[i], sizeof profStrs[i], "%u", static_cast<unsigned>(pv));
-            profNodes[i] = p->integer(pv);
+            profNodesA[i] = p->integer(pv);
+            profNodesB[i] = p->integer(pv);
         }
-        const int arrayIdx = p->array(profNodes, pc);
-        const int lvKey = p->string("VTMaxDecodeLevel");
+        const int arrayIdxA = p->array(profNodesA, pc);
+        const int arrayIdxB = p->array(profNodesB, pc);
         for (unsigned i = 0; i < pc; ++i) {
-            const int oneKey[1] = {lvKey};
-            const int lvVal[1] = {p->integer(isHevc ? 156 : 52)};
-            dVals[i] = p->dict(oneKey, lvVal, 1);
-            dKeys[i] = p->string(profStrs[i]);
+            const int detailKeys[2] = {p->string("VTMaxDecodeLevel"), p->string("VTMaxPlaybackLevel")};
+            const int detailValsA[2] = {p->integer(maxLevel), p->integer(maxLevel)};
+            const int detailValsB[2] = {p->integer(maxLevel), p->integer(maxLevel)};
+            dIdxA[i] = p->dict(detailKeys, detailValsA, 2);
+            dIdxB[i] = p->dict(detailKeys, detailValsB, 2);
+            keysA[i] = p->string(profStrs[i]);
+            keysB[i] = p->string(profStrs[i]);
         }
-        const int detailsIdx = p->dict(dKeys, dVals, pc);
-        const int capKeysP[2] = {p->string("VTSupportedProfileArray"), p->string("VTPerProfileDetails")};
-        const int capValsP[2] = {arrayIdx, detailsIdx};
-        const int capsDict = p->dict(capKeysP, capValsP, 2);
+        const int detailsIdxA = p->dict(keysA, dIdxA, pc);
+        const int detailsIdxB = p->dict(keysB, dIdxB, pc);
+        const int capKeysP[4] = {p->string("VTSupportedProfiles"), p->string("VTPerProfileSupport"),
+                                 p->string("VTSupportedProfileArray"), p->string("VTPerProfileDetails")};
+        const int capValsP[4] = {arrayIdxA, detailsIdxA, arrayIdxB, detailsIdxB};
+        const int capsDict = p->dict(capKeysP, capValsP, 4);
 
         Writer w(buffer, 8192);
         w.header(h.type, FlagReply, h.uuid, h.request);
